@@ -63,7 +63,9 @@ CREATE TABLE IF NOT EXISTS rejected_records (
     city         TEXT NOT NULL,
     weather_date DATE,
     reason       TEXT NOT NULL,
-    rejected_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    rejected_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT rejected_records_city_date_reason_key
+        UNIQUE (city, weather_date, reason)
 );
 
 CREATE TABLE IF NOT EXISTS etl_run_log (
@@ -79,3 +81,52 @@ CREATE TABLE IF NOT EXISTS etl_run_log (
 
 CREATE INDEX IF NOT EXISTS idx_fact_weather_date ON fact_daily_weather (weather_date);
 CREATE INDEX IF NOT EXISTS idx_rejected_run_id ON rejected_records (run_id);
+
+-- Upgrade databases created before the partial status and the reject key.
+-- Replace any check on status that does not allow "partial".
+DO $$
+DECLARE
+    constraint_name text;
+    definition text;
+BEGIN
+    SELECT conname, pg_get_constraintdef(oid)
+      INTO constraint_name, definition
+    FROM pg_constraint
+    WHERE conrelid = 'etl_run_log'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%status%'
+    LIMIT 1;
+
+    IF constraint_name IS NULL THEN
+        ALTER TABLE etl_run_log
+            ADD CONSTRAINT etl_run_log_status_check
+            CHECK (status IN ('running', 'success', 'partial', 'failed'));
+    ELSIF position('partial' in definition) = 0 THEN
+        EXECUTE format('ALTER TABLE etl_run_log DROP CONSTRAINT %I', constraint_name);
+        ALTER TABLE etl_run_log
+            ADD CONSTRAINT etl_run_log_status_check
+            CHECK (status IN ('running', 'success', 'partial', 'failed'));
+    END IF;
+END $$;
+
+-- Keep one reject per town, day, and reason. Remove older duplicates before
+-- adding the key so the migration works on a database with old rows.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'rejected_records'::regclass
+          AND conname = 'rejected_records_city_date_reason_key'
+    ) THEN
+        DELETE FROM rejected_records AS old
+        USING rejected_records AS keep
+        WHERE old.reject_id > keep.reject_id
+          AND old.city = keep.city
+          AND old.weather_date IS NOT DISTINCT FROM keep.weather_date
+          AND old.reason = keep.reason;
+
+        ALTER TABLE rejected_records
+            ADD CONSTRAINT rejected_records_city_date_reason_key
+            UNIQUE (city, weather_date, reason);
+    END IF;
+END $$;

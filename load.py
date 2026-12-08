@@ -72,10 +72,12 @@ ON CONFLICT (city_id, month_start) DO UPDATE SET
     loaded_at = CURRENT_TIMESTAMP
 """
 
-# Rejects are appended, not upserted. Each run keeps its own rows for audit.
+# Each run records its rejects for audit. The unique key on town, day, and
+# reason stops a late-window reread from inserting the same reject again.
 INSERT_REJECT = """
 INSERT INTO rejected_records (run_id, city, weather_date, reason)
 VALUES %s
+ON CONFLICT (city, weather_date, reason) DO NOTHING
 """
 
 # GREATEST stops an older batch from moving the watermark backwards.
