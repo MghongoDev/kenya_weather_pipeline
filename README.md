@@ -42,7 +42,7 @@ The first run loads every day from 1 January 2025 through five days before today
 
 ```
 kenya_weather_pipeline/
-├── .env
+├── .env.example
 ├── .gitignore
 ├── requirements.txt
 ├── requirements-dev.txt
