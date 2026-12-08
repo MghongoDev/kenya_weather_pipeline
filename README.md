@@ -326,4 +326,4 @@ All four stretch goals in the brief are implemented.
 
 ## Credit
 
-Weather and geocoding data come from Open-Meteo. The endpoints and the five-day delay follow the Open-Meteo documentation checked on 18 November 2026.
+Weather and geocoding data come from [Open-Meteo](https://open-meteo.com/). The endpoints and the five-day delay follow the Open-Meteo documentation checked on 18 November 2026.
