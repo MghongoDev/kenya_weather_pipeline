@@ -41,7 +41,8 @@ def run(
     log: logging.Logger | None = None,
     connection_params: dict | None = None,
 ) -> int:
-    """Run one full pipeline cycle. Return 0 on success and 1 on failure."""
+    """Run one full pipeline cycle. Return 0 when the run commits, including a
+    partial run. Return 1 when no data loads or the database fails."""
     log = log or logging.getLogger("weather")
     run_id = str(uuid4())
     started_at = datetime.now(timezone.utc)
@@ -54,8 +55,12 @@ def run(
         # The schema commits first, so a failed data load can still write a run log.
         with conn:
             load.create_tables(conn)
+        # Commit the running row before any data write. Another session can see
+        # the run in progress, and a failed data load cannot roll it back.
         with conn:
             load.record_run(conn, run_id, started_at, "running")
+            # End the running-row transaction before the data work starts.
+            conn.commit()
 
             known = load.existing_city_names(conn)
             # Config towns, CLI additions, then towns already in dim_city.
@@ -130,6 +135,14 @@ def run(
                 detail = ", ".join(f"{town} ({reason})" for town, reason in failures.items())
                 raise RuntimeError(f"all towns failed extraction: {detail}")
 
+            if failures:
+                status = "partial"
+                detail = "; ".join(f"{town} ({reason})" for town, reason in failures.items())
+                error_message = f"{len(failures)} of {len(todo)} towns failed: {detail}"
+            else:
+                status = "success"
+                error_message = None
+
             # Dimensions before facts so the foreign keys resolve.
             load.upsert_cities(conn, cities)
             load.upsert_dates(conn, build_dim_date(days))
@@ -140,12 +153,15 @@ def run(
             for city_id, last_date in watermarks.items():
                 load.upsert_watermark(conn, city_id, last_date)
             load.record_run(
-                conn, run_id, started_at, "success",
+                conn, run_id, started_at, status,
                 counts["extracted"], counts["loaded"], counts["rejected"],
-                None, datetime.now(timezone.utc),
+                error_message, datetime.now(timezone.utc),
             )
 
-        log.info("run %s committed: %s", run_id, counts)
+        if status == "partial":
+            log.warning("run %s committed partial: %s", run_id, error_message)
+        else:
+            log.info("run %s committed: %s", run_id, counts)
         return 0
 
     except Exception as exc:
