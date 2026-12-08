@@ -1,12 +1,14 @@
 # Kenya City Weather Pipeline
 
-This pipeline loads daily weather history for five Kenyan towns into a PostgreSQL star schema. It fetches from Open-Meteo, validates every day, and writes dimensions and facts in one transaction. Each run requests only days that Open-Meteo has published.
+This pipeline loads daily weather history for five Kenyan towns into a PostgreSQL star schema. It fetches from Open-Meteo, validates every day, and writes dimensions and facts in one transaction. Each run requests only days that Open-Meteo has published. It records each run as success, partial, or failed.
 
 The advisory team uses the tables to answer three questions. Which town had the most rainfall each month? How many rainy days did each town have in each season? Which days were the hottest and coldest?
 
 ## Project status
 
 The pipeline has completed full backfills for the five default towns. `logs/pipeline.log` holds the run history. A second run on the same day rereads only the three-day late window and adds no duplicate rows. The delete-and-reload test below checks that watermarks select the right dates.
+
+A run where some but not all towns fail is recorded as partial. The data from the towns that loaded is committed, and `error_message` names each failed town. A rejected town, day, and reason is stored once, so the late-window reread does not duplicate it. A run where every town fails is recorded as failed.
 
 The acceptance checks below are the verification path.
 
@@ -26,17 +28,7 @@ You need Python 3.10 or newer, a PostgreSQL database, and internet access.
    pip install -r requirements.txt
    ```
 
-2. Copy `.env.example` to `.env` and fill in the Aiven values. Keep `DB_SSLMODE=require`. Aiven needs TLS.
-
-   ```
-   DB_HOST=your-aiven-host.aivencloud.com
-   DB_PORT=12345
-   DB_NAME=defaultdb
-   DB_USER=avnadmin
-   DB_PASSWORD=your-password
-   DB_SSLMODE=require
-   LOG_LEVEL=INFO
-   ```
+2. Copy `.env.example` to `.env` and fill in the Aiven values. Keep `DB_SSLMODE=require`. Aiven needs TLS. The template lists every variable, including `DB_PASSWORD`.
 
 3. Run the pipeline.
 
@@ -44,7 +36,7 @@ You need Python 3.10 or newer, a PostgreSQL database, and internet access.
    python pipeline.py
    ```
 
-The first run loads every day from 1 January 2025 through five days before today. A second run on the same day loads nothing and duplicates nothing. 
+The first run loads every day from 1 January 2025 through five days before today. A second run on the same day loads nothing and duplicates nothing.
 
 ## Layout
 
@@ -53,6 +45,7 @@ kenya_weather_pipeline/
 ├── .env
 ├── .gitignore
 ├── requirements.txt
+├── requirements-dev.txt
 ├── config.py
 ├── extract.py
 ├── transform.py
@@ -61,6 +54,9 @@ kenya_weather_pipeline/
 ├── sql/
 │   ├── create_tables.sql
 │   └── business_questions.sql
+├── tests/
+│   ├── conftest.py
+│   └── test_transform.py
 ├── logs/
 └── README.md
 ```
@@ -69,7 +65,7 @@ A `.env.example` template sits beside `.env` for setup. It holds no real passwor
 
 `config.py` holds the town list, endpoints, dates, Aiven settings, and logging level. `extract.py` fetches JSON and maps the response fields. `transform.py` reshapes columns into rows, validates them, and builds the calendar dimension. `load.py` creates tables and writes rows with upserts. `pipeline.py` runs the stages and records the outcome. The `logs` folder holds `pipeline.log` after the first run.
 
-This README holds the prose documentation. The Python and SQL files explain their own decisions in comments. The layout has no separate tutorial, how-to, reference, or explanation directories.
+This README holds the prose documentation. It follows the four-part Divio model. Quick start is the tutorial. Commands and Check a run are how-to guides. Tables, Configuration, and Validation rules are reference. How the pipeline works, Failure paths, Scheduling, and Troubleshooting are explanation. The layout has no separate tutorial, how-to, reference, or explanation directories. Unit tests live in `tests/`.
 
 ## How the pipeline works
 
@@ -79,9 +75,11 @@ Open-Meteo returns parallel lists, one list per measure. The transform zips thos
 
 Rows that fail validation go to `rejected_records` with a reason code. Valid rows go to the fact table. The load writes `dim_city` first, then `dim_date`, then `fact_daily_weather`, then the watermark. All writes share one transaction. The watermark advances only when that transaction commits.
 
-Open-Meteo can revise recent published days. Each run rereads the last three published days. The upsert on town and date replaces those rows, so the reread adds no copies. The run then rebuilds `monthly_city_weather` from the daily fact table in the same transaction.
+The run log gets a `running` row before the data transaction. That row commits on its own, so another session can see the run in progress. The data transaction updates it to success, partial, or failed.
 
-If one town fails after its retries, the pipeline logs the error and continues with the other towns. If the database write fails, the transaction rolls back and the run log records a failed run.
+Open-Meteo can revise recent published days. Each run rereads the last three published days. The upsert on town and date replaces those rows, so the reread adds no copies. The run then rebuilds `monthly_city_weather` from the daily fact table in the same transaction. A rejected town, day, and reason has a unique key. A reread that produces the same reject does not add a second row to `rejected_records`.
+
+If one or more towns fail after their retries, the pipeline logs each error and loads the towns that work. A run with at least one failure is recorded as partial. The data from the towns that loaded is committed, and `error_message` lists each failed town and reason. The failed towns keep their old watermarks, so the next run retries them. If every town fails, the run records as failed and commits no data. If the database write fails, the transaction rolls back and the run log records a failed run.
 
 ## Tables
 
@@ -92,12 +90,27 @@ If one town fails after its retries, the pipeline logs the error and continues w
 | `fact_daily_weather` | one town on one day | composite key `city_id`, `weather_date`; temperatures, precipitation, rain, wind, `is_rainy_day`, `loaded_at` |
 | `monthly_city_weather` | one town in one month | composite key `city_id`, `month_start`; total rainfall, rainy days, average temperature |
 | `etl_watermark` | one town | `city_id`, `last_date_loaded` |
-| `rejected_records` | one bad record | `run_id`, city, date, reason, `rejected_at` |
+| `rejected_records` | one rejected town-day and reason | unique key `city`, `weather_date`, `reason`; `run_id`, `rejected_at` |
 | `etl_run_log` | one pipeline run | `run_id`, times, row counts, status, error message |
 
 `season` takes three values. March through May is `Long rains`. October through December is `Short rains`. The other months are `Dry`.
 
 The fact table uses a composite key because one town has many days and one date has many towns. The upsert targets that pair, so a rerun updates existing rows instead of adding copies.
+
+## Run statuses
+
+`etl_run_log` stores one row per run. The status column carries these values.
+
+| Status | Meaning |
+|---|---|
+| `running` | The run is in progress. The row is committed before the data writes. |
+| `success` | Every town in the run loaded. |
+| `partial` | Some but not all towns failed. The data from the towns that loaded is committed, and `error_message` lists the failures. |
+| `failed` | No town loaded, or the database write failed. The run commits no data. |
+
+A crashed process can leave a `running` row. The next run writes a new row. The old row stays in the log.
+
+The command exits 0 when the run commits, including a partial run. It exits 1 when no data loads or the database fails.
 
 ## Terms
 
@@ -108,6 +121,7 @@ The fact table uses a composite key because one town has many days and one date 
 | Late window | The last three published days. Every run rereads them to pick up revisions |
 | Grain | What one row in a table represents |
 | Reject | A day that fails validation and goes to `rejected_records` with a reason code |
+| Partial | A run where some but not all towns failed. The data from the towns that loaded is committed, and `error_message` lists the failures |
 | Upsert | An insert that updates the row with the same key instead of adding a copy |
 | Watermark | The last day loaded for one town. The next run starts the day after it |
 
@@ -158,7 +172,16 @@ python pipeline.py --full-refresh
 Answer the three business questions. `psql` asks for the password, so it never appears in the command.
 
 ```
-psql "$(python -c "import config; p=config.database_params(); print('host=%s port=%s dbname=%s user=%s sslmode=%s' % (p['host'], p['port'], p['dbname'], p['user'], p['sslmode']))")" -f sql/business_questions.sql
+psql "$(python -c "import config; p=config.database_params(); print('host=%s port=%s dbname=%s user=%s sslmode=%s' % (p['host'], p['port'], p['dbname'], p['user'], p['sslmode']))" -f sql/business_questions.sql
+```
+
+## Tests
+
+The transform functions are pure. `tests/test_transform.py` covers reshaping, validation, derivation, and calendar rows. The tests need no database and no network access.
+
+```
+pip install -r requirements-dev.txt
+pytest
 ```
 
 ## Validation rules
@@ -174,7 +197,7 @@ The transform rejects a row for any of these reasons.
 | `negative_precipitation` | precipitation or rain is negative |
 | `duplicate_town_date` | the same town and date appear twice in one batch |
 
-A rejected row never reaches the fact table. The run log records the count for each run.
+A rejected row never reaches the fact table. The run log records the count for each run. A rejected town, day, and reason is stored once. A later reread that produces the same reject is skipped.
 
 ## Check a run
 
@@ -196,12 +219,11 @@ JOIN dim_city AS c USING (city_id)
 ORDER BY c.name;
 ```
 
-Check that extraction equals loading plus rejection for the last run.
+Check that extraction equals loading plus rejection for the last run. The query includes partial and failed runs.
 
 ```sql
 SELECT status, rows_extracted, rows_loaded, rows_rejected
 FROM etl_run_log
-WHERE status = 'success'
 ORDER BY started_at DESC
 LIMIT 1;
 ```
@@ -262,9 +284,9 @@ On Windows, use Task Scheduler with `python pipeline.py` as the action and the p
 
 ## Failure paths
 
-A geocoding or weather request can fail after three retries. The pipeline logs that town and processes the rest. Those towns keep their old watermarks, so a later run picks them up again. If every town fails, the run is marked failed and the error message names each town.
+A geocoding or weather request can fail after three retries. If some towns fail, the pipeline loads the rest and records the run as partial. The command exits 0 because the run commits. The log status and `error_message` name the missing towns. Those towns keep their old watermarks, so a later run picks them up again. If every town fails, the run records as failed and commits no data, and the command exits 1.
 
-A database error rolls back the transaction. The fact rows, dimension rows, and watermark change together or not at all. The run log gets a `failed` row with the error message. Block the Open-Meteo host while leaving the database reachable to see this path. Turning off all network access also blocks Aiven, so the pipeline cannot write a run log row.
+A database error rolls back the transaction. The fact rows, dimension rows, and watermark change together or not at all. The run log gets a `failed` row with the error message and the command exits 1. Block the Open-Meteo host while leaving the database reachable to see this path. Turning off all network access also blocks Aiven, so the pipeline cannot write a run log row.
 
 ## Troubleshooting
 
@@ -272,6 +294,7 @@ A database error rolls back the transaction. The fact rows, dimension rows, and 
 |---|---|---|
 | A rerun loads zero rows | Watermark query in Check a run | The town is loaded through the cutoff |
 | A town is missing from a run | `logs/pipeline.log` | Geocoding or weather fetch failed. The town keeps its old watermark, so a later run retries it |
+| A run is partial | `status` and `error_message` in `etl_run_log` | Some towns failed. The data from the towns that loaded is committed. Fix the failed towns and run again |
 | A run ends with `failed` | `error_message` in `etl_run_log` | The transaction rolled back. No fact, dimension, or watermark row from that run was kept |
 | Rows appear in `rejected_records` | `reason` column | The day broke a validation rule in the table above |
 | `bash: cron: command not found` | The scheduler host | Cron is not installed. Install it before using the entry above |
@@ -284,6 +307,9 @@ A database error rolls back the transaction. The fact rows, dimension rows, and 
 - The monthly fact matches the daily fact after the late-window reread.
 - No fact row has a date newer than five days before today.
 - A row with maximum below minimum lands in `rejected_records`.
+- A run with one town failing is recorded as partial, and `error_message` names the town.
+- A reread of a rejected town, day, and reason does not add a second row to `rejected_records`.
+- The transform unit tests pass with `pytest`.
 - With Open-Meteo blocked and the database reachable, the run log records a failed run with an error message.
 - For every town, extracted equals loaded plus rejected.
 - No password appears in code, logs, or version control.
